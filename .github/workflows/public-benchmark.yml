@@ -1,0 +1,72 @@
+name: Public full-band singing benchmark
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/public-benchmark.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-full-band-benchmark
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONUNBUFFERED: '1'
+      OMP_NUM_THREADS: '3'
+      MKL_NUM_THREADS: '3'
+      OPENBLAS_NUM_THREADS: '3'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Prepare evidence directory
+        shell: bash
+        run: |
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/commit.txt
+          test "$(cat evidence/commit.txt)" = "$GITHUB_SHA"
+          sha256sum README.md benchmark.py .github/workflows/public-benchmark.yml > evidence/source-sha256.txt
+          { uname -a; lscpu; free -h; df -h .; } > evidence/runner.txt
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13.5'
+      - name: Install pinned CPU dependencies
+        shell: bash
+        run: |
+          {
+            python --version
+            python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.10.0+cpu' 'torchaudio==2.10.0+cpu'
+            python -m pip install --no-cache-dir 'demucs==4.0.1' 'numpy==2.3.5' 'scipy==1.17.0' 'soundfile==0.13.1' 'dora-search==0.1.12' 'einops==0.8.2' 'julius==0.2.7' 'lameenc==1.8.2' 'openunmix==1.3.0' 'PyYAML==6.0.3' 'tqdm==4.67.3' 'omegaconf==2.3.0' 'antlr4-python3-runtime==4.9.3' 'submitit==1.5.4' 'retrying==1.4.2' 'treetable==0.2.6'
+            python -m pip check
+            python -m pip freeze > evidence/environment.txt
+            python -m py_compile benchmark.py
+          } 2>&1 | tee evidence/install.log
+      - name: Execute two predeclared original full-band cases
+        shell: bash
+        run: |
+          set +e
+          /usr/bin/time -v -o evidence/resources.txt python benchmark.py 2>&1 | tee evidence/benchmark.log
+          statuses=("${PIPESTATUS[@]}")
+          printf '%s\n' "${statuses[0]}" > evidence/exit-status.txt
+          if [ "${statuses[1]}" -ne 0 ]; then exit 1; fi
+          exit "${statuses[0]}"
+      - name: Evidence manifest
+        if: always()
+        shell: bash
+        run: |
+          if [ -d evidence ]; then
+            (cd evidence; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS)
+          fi
+      - name: Archive numerical results and execution evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: public-full-band-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 3
