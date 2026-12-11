@@ -1,0 +1,66 @@
+name: Public Javanese alignment preflight
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/alignment-preflight.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-javanese-alignment-preflight
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OMP_NUM_THREADS: '3'
+      MKL_NUM_THREADS: '3'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13.5'
+      - name: Verify public preflight inputs and prepare offline wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p alignment-evidence/wheels
+          {
+            git rev-parse HEAD > alignment-evidence/commit.txt
+            sha256sum alignment_preflight.py .github/workflows/alignment-preflight.yml > alignment-evidence/source-sha256.txt
+            python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.10.0+cpu'
+            python -m pip install --no-cache-dir 'numpy==2.3.5' 'scipy==1.17.0' 'numba==0.65.1' 'more-itertools==11.1.0' 'tqdm==4.67.3' 'requests==2.32.5' 'regex==2026.5.9'
+            python -m pip download --no-deps --no-binary openai-whisper 'openai-whisper==20250625' -d /tmp/whisper-src
+            echo '37a91a3921809d9f44748ffc73c0a55c9f366c85a3ef5c2ae0cc09540432eb96  /tmp/whisper-src/openai_whisper-20250625.tar.gz' | sha256sum -c -
+            python -m pip wheel --no-deps /tmp/whisper-src/openai_whisper-20250625.tar.gz 'tiktoken==0.12.0' -w alignment-evidence/wheels
+            python -m pip install --no-deps --no-index --find-links alignment-evidence/wheels 'openai-whisper==20250625' 'tiktoken==0.12.0'
+            python -m pip freeze > alignment-evidence/environment.txt
+            python -m py_compile alignment_preflight.py
+          } 2>&1 | tee alignment-evidence/install.log
+      - name: Execute public alignment preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/time -v -o alignment-evidence/resources.txt python alignment_preflight.py 2>&1 | tee alignment-evidence/preflight.log
+      - name: Seal evidence
+        if: always()
+        shell: bash
+        run: |
+          if [ -d alignment-evidence ]; then
+            (cd alignment-evidence; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS)
+          fi
+      - name: Retain public evidence and verified offline alignment model
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: public-alignment-preflight
+          path: alignment-evidence/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
