@@ -1,0 +1,153 @@
+name: Public official lyric timing metadata probe
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/lyric-metadata-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-lyric-metadata-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Probe existing public metadata and captions without media acquisition
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lyric-metadata
+          git rev-parse HEAD > lyric-metadata/commit.txt
+          sha256sum .github/workflows/lyric-metadata-probe.yml > lyric-metadata/source-sha256.txt
+          python3 - <<'PY'
+          import hashlib, html, json, os, re, time, unicodedata, urllib.parse, urllib.request, urllib.error, xml.etree.ElementTree as ET
+          from pathlib import Path
+          P=Path('lyric-metadata')
+          out={'scope':'public metadata and existing timed text only; no media acquisition, raw lyrics, private inputs, authentication or access bypass','head':os.environ.get('GITHUB_SHA'),'run_id':os.environ.get('GITHUB_RUN_ID'),'video_ids':['AMzEtVJLhHM','Uv64cvpgGc8','qKlt23RiPx0'],'requests':[],'videos':[],'catalog':[],'lrc_candidates':[]}
+          def seal():
+              (P/'probe.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          def get(label,url,limit=4_000_000):
+              receipt={'label':label,'host':urllib.parse.urlsplit(url).hostname}
+              out['requests'].append(receipt);seal()
+              try:
+                  if not url.startswith('https://'):raise ValueError('non-HTTPS')
+                  req=urllib.request.Request(url,headers={'User-Agent':'FTSJM-public-metadata/1.0','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=20) as r:
+                      if not r.geturl().startswith('https://'):raise ValueError('non-HTTPS response')
+                      b=r.read(limit+1)
+                      receipt.update(status=r.status,bytes=len(b),content_type=r.headers.get('Content-Type','').split(';')[0])
+                  if len(b)>limit:raise ValueError('size limit')
+                  receipt['sha256']=hashlib.sha256(b).hexdigest()
+                  return b
+              except urllib.error.HTTPError as e:
+                  receipt.update(status=e.code,error_type='HTTPError');return None
+              except Exception as e:
+                  receipt.update(error_type=type(e).__name__);return None
+              finally:seal()
+          def normalize(t):
+              return ' '.join(re.findall(r'[^\W\d_]+',unicodedata.normalize('NFC',html.unescape(t)).casefold()))
+          def cue(t,start,end=None):
+              n=normalize(t)
+              return {'start_seconds':float(start),'end_seconds':None if end is None else float(end),'normalized_text_sha256':hashlib.sha256(n.encode()).hexdigest(),'word_count':len(n.split()),'vowel_letter_count':sum(c in 'aeiou' for c in n)}
+          def captions(b):
+              if not b:return []
+              try:
+                  obj=json.loads(b);cs=[]
+                  for e in obj.get('events',[]):
+                      if 'tStartMs' in e and e.get('segs'):
+                          a=e['tStartMs']/1000; d=e.get('dDurationMs')
+                          text=''.join(s.get('utf8','') for s in e['segs'])
+                          if normalize(text):cs.append(cue(text,a,None if d is None else a+d/1000))
+                  return cs
+              except (ValueError,TypeError,KeyError):
+                  try:
+                      root=ET.fromstring(b);cs=[]
+                      for e in root.iter():
+                          if e.tag=='text' and 'start' in e.attrib:
+                              a=float(e.attrib['start']);d=e.attrib.get('dur');text=''.join(e.itertext())
+                              if normalize(text):cs.append(cue(text,a,None if d is None else a+float(d)))
+                          elif e.tag=='p' and 't' in e.attrib:
+                              a=float(e.attrib['t'])/1000;d=e.attrib.get('d');text=''.join(e.itertext())
+                              if normalize(text):cs.append(cue(text,a,None if d is None else a+float(d)/1000))
+                      return cs
+                  except (ET.ParseError,ValueError,TypeError):return []
+          for vid in out['video_ids']:
+              row={'video_id':vid,'player_metadata_available':False,'public_caption_tracks':[],'caption_cues':[]}
+              out['videos'].append(row)
+              b=get('watch_'+vid,'https://www.youtube.com/watch?v='+vid)
+              tracks=[]
+              if b:
+                  text=b.decode('utf-8','replace')
+                  match=re.search(r'(?:var\s+)?ytInitialPlayerResponse\s*=\s*',text)
+                  if match:
+                      try:
+                          player,_=json.JSONDecoder().raw_decode(text[match.end():])
+                          d=player.get('videoDetails',{})
+                          status=player.get('playabilityStatus',{}).get('status')
+                          row.update(player_metadata_available=True,playability=status,player_video_id=d.get('videoId'),duration_seconds=int(d['lengthSeconds']) if str(d.get('lengthSeconds','')).isdigit() else None)
+                          if status=='OK' and d.get('videoId')==vid:
+                              tracks=player.get('captions',{}).get('playerCaptionsTracklistRenderer',{}).get('captionTracks',[])
+                      except (ValueError,TypeError,KeyError):row['player_parse_failed']=True
+              # Inspect only the public caption listing. No authenticated API,
+              # client impersonation, media URL discovery or access circumvention.
+              b=get('caption_list_'+vid,'https://www.youtube.com/api/timedtext?'+urllib.parse.urlencode({'v':vid,'type':'list'}),200_000)
+              if b:
+                  try:
+                      t=ET.fromstring(b)
+                      row['listed_caption_tracks']=[{'language':e.get('lang_code'),'kind':e.get('kind')} for e in t.iter('track')]
+                  except ET.ParseError:row['caption_list_unparsed']=True
+              for tr in tracks:
+                  row['public_caption_tracks'].append({'language':tr.get('languageCode'),'kind':tr.get('kind'),'translatable':tr.get('isTranslatable')})
+              # Only a track link actually furnished by a public, playable page.
+              # Never print or archive the URL, signatures or raw lyric content.
+              admitted=[t for t in tracks if t.get('languageCode') in ('jv','jw','id','jv-ID','id-ID') and t.get('kind')!='asr']
+              if admitted:
+                  tr=admitted[0];url=tr.get('baseUrl','');u=urllib.parse.urlsplit(url)
+                  if u.scheme=='https' and u.hostname in ('www.youtube.com','youtube.com') and u.path=='/api/timedtext':
+                      row['caption_cues']=captions(get('public_caption_'+vid,url,1_000_000))
+                      row['caption_granularity']='caption display intervals, not phonetic boundaries'
+              seal()
+          b=get('lrclib_search','https://lrclib.net/api/search?'+urllib.parse.urlencode({'track_name':'Sumandhing','artist_name':'Wahyu F Giri'}),1_000_000)
+          if b:
+              try:
+                  for r in json.loads(b):
+                      if normalize(r.get('trackName',''))!='sumandhing':continue
+                      if normalize(r.get('artistName',''))!='wahyu f giri':continue
+                      row={'id':r.get('id'),'track_name':r.get('trackName'),'artist_name':r.get('artistName'),'album_name':r.get('albumName'),'duration_seconds':r.get('duration'),'has_synced_lyrics':bool(r.get('syncedLyrics')),'cues':[]}
+                      for line in (r.get('syncedLyrics') or '').splitlines():
+                          m=re.match(r'^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.+)$',line)
+                          if m:row['cues'].append(cue(m.group(3),int(m.group(1))*60+float(m.group(2))))
+                      row['granularity']='community line start timestamps; no native word boundaries'
+                      out['lrc_candidates'].append(row)
+              except (ValueError,TypeError,KeyError):out['lrc_parse_failed']=True
+          b=get('itunes_original_single_lookup','https://itunes.apple.com/lookup?'+urllib.parse.urlencode({'id':'1867498127','entity':'song','country':'id'}),500_000)
+          if b:
+              try:
+                  for r in json.loads(b).get('results',[]):
+                      if r.get('wrapperType')=='track' and normalize(r.get('trackName',''))=='sumandhing':
+                          out['catalog'].append({k:r.get(k) for k in ['trackId','collectionId','trackName','artistName','trackTimeMillis','releaseDate','country']})
+              except (ValueError,TypeError,KeyError):out['catalog_parse_failed']=True
+          out['timed_cue_count']=sum(len(v['caption_cues']) for v in out['videos'])+sum(len(r['cues']) for r in out['lrc_candidates'])
+          out['complete']=True;seal()
+          print(json.dumps({'request_summary':out['requests'],'videos':[{'video_id':v['video_id'],'playability':v.get('playability'),'duration_seconds':v.get('duration_seconds'),'tracks':len(v['public_caption_tracks']),'cues':len(v['caption_cues'])} for v in out['videos']],'lrc_candidates':len(out['lrc_candidates']),'catalog':out['catalog'],'timed_cue_count':out['timed_cue_count']},ensure_ascii=True))
+          PY
+      - name: Seal metadata evidence
+        if: always()
+        shell: bash
+        run: |
+          if [ -d lyric-metadata ]; then
+            (cd lyric-metadata; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS)
+          fi
+      - name: Archive public metadata receipts only
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: public-lyric-metadata-evidence
+          path: lyric-metadata/
+          if-no-files-found: error
+          retention-days: 3
