@@ -1,0 +1,48 @@
+name: Public Javanese MMS model transport
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mms-jav-transport.yml']
+permissions:
+  contents: read
+jobs:
+  transport:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Acquire and verify upstream public files only
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence/model
+          python3 - <<'PY'
+          import urllib.request, json, hashlib, os, shutil
+          from pathlib import Path
+          model='facebook/mms-tts-jav'
+          rev='20b9afe52479f931f08bbdd9b737c4d9cd0bf764'
+          root=Path('evidence')
+          meta=json.load(urllib.request.urlopen('https://huggingface.co/api/models/'+model+'/revision/'+rev,timeout=40))
+          assert meta['sha']==rev, meta.get('sha')
+          assert meta.get('cardData',{}).get('license')=='cc-by-nc-4.0'
+          expected='c79db3e99401c579b7fc643bafe65e992c75f066d14536022ba18a294640f209'
+          records=[]
+          for name in ['README.md','config.json','vocab.json','tokenizer_config.json','special_tokens_map.json','model.safetensors']:
+              dest=root/'model'/name
+              with urllib.request.urlopen('https://huggingface.co/'+model+'/resolve/'+rev+'/'+name,timeout=60) as response, dest.open('wb') as out:
+                  shutil.copyfileobj(response,out)
+              digest=hashlib.file_digest(dest.open('rb'),'sha256').hexdigest()
+              if name=='model.safetensors':
+                  assert digest==expected,digest
+              records.append({'name':name,'size':dest.stat().st_size,'sha256':digest})
+              print(name,dest.stat().st_size,digest,flush=True)
+          assert 'cc-by-nc-4.0' in (root/'model/README.md').read_text().lower()
+          (root/'receipt.json').write_text(json.dumps({'model':model,'revision':rev,'license':'CC BY-NC 4.0','license_url':'https://creativecommons.org/licenses/by-nc/4.0/','scope':'unaltered public files for noncommercial research; no private inputs, no inference','head':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'files':records},indent=2)+'\n')
+          PY
+          (cd evidence; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: public-mms-jav-model
+          path: evidence/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
